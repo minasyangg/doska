@@ -1,0 +1,11 @@
+# Все текстовые файлы хранятся и выкладываются с LF — даже при клонировании
+# или копировании на Windows. CRLF ломает shebang-скрипты (`bash\r`, `node\r`),
+# а в git превращает каждый файл в «изменённый».
+* text=auto eol=lf
+
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.webp binary
+*.gif  binary
+*.woff2 binary
