@@ -427,9 +427,36 @@ function loginFailed(key) {
   a.n++; a.until = Date.now() + 15 * 60 * 1000;
 }
 
+/* Журнал входов. Всё, что мешает человеку попасть на доску, — одной строкой с
+   приставкой «вход», чтобы разбор жалобы «не могу войти» начинался с
+   grep 'вход' out.log, а не с догадок: раньше отказы (просроченный тикет,
+   неверный пароль, сокет без сессии) не оставляли следа вовсе. Пишем и удачи:
+   «тикет выдан, а входа нет» видно только в паре. Формат нарочно не похож на
+   строки комнат — scripts/day-report.js их не считает.
+
+   Повторы с ключом схлопываются до раза в минуту: браузер без сессии
+   переподключает сокет каждые несколько секунд, и без этого одна открытая
+   вкладка заваливала бы журнал. */
+const authSeen = new Map();
+function authLog(text, key) {
+  if (key) {
+    const now = Date.now(), last = authSeen.get(key);
+    if (last && now - last < 60 * 1000) return;
+    if (authSeen.size >= 5000) authSeen.clear();
+    authSeen.set(key, now);
+  }
+  console.log('вход ' + text);
+}
+// gotrue сам начинает сетевые сбои с «Supabase недоступен:», а 5xx — нет
+const authWhy = e => (e.transport && !/^Supabase/.test(e.message) ? 'Supabase недоступен: ' : '') + e.message;
+const whoIs = s => !s ? 'без сессии'
+  : s.kind === 'user' ? (s.fullName || 'без имени') + ' <' + (s.email || '?') + '>'
+  : 'гость ' + (s.name || '?');
+
 /** Общий вход в сессию: обменяли токены — поставили куку. */
-async function startSession(req, res, tokens, redirect) {
+async function startSession(req, res, tokens, redirect, how) {
   const s = await session.createUser(tokens);
+  authLog('✓ ' + how + ': ' + whoIs(s) + (redirect ? ' → ' + redirect : ''));
   const head = { 'set-cookie': session.cookieFor(req, s.sid), 'cache-control': 'no-store' };
   if (redirect) { res.writeHead(302, { ...head, location: redirect }); return res.end(); }
   head['content-type'] = 'application/json; charset=utf-8';
@@ -449,9 +476,13 @@ const SSO_SECRET = process.env.DOSKA_SSO_SECRET || '';
    своей сессии у него тут нет — вместо формы входа отправляем его в mcko-app,
    и если он там уже вошёл, то вернётся сюда уже с сессией и ничего не вводя. */
 const MCKO_URL = (process.env.MCKO_URL || '').replace(/\/+$/, '');
+/* Использованные и просроченные тикеты держим ещё пять минут — не для входа,
+   а для журнала: иначе «ссылку открыли второй раз» и «опоздали на минуту»
+   выглядели бы одинаково, как «тикет не найден». */
+const TICKET_KEEP = 5 * 60 * 1000;
 setInterval(() => {
   const now = Date.now();
-  for (const [k, v] of tickets) if (v.until < now) tickets.delete(k);
+  for (const [k, v] of tickets) if (v.until + TICKET_KEEP < now) tickets.delete(k);
 }, 30000).unref();
 
 /* ═══════════════ HTTP: обработчики ═══════════════ */
@@ -477,15 +508,21 @@ async function handleAuth(req, res, url, p) {
     const ip = 'ip|' + clientIp(req), mail = 'mail|' + email;
     for (const [key, max] of [[ip, LOGIN_PER_IP], [mail, LOGIN_PER_MAIL]]) {
       const wait = loginBlocked(key, max);
-      if (wait) return reply(res, 429, { error: 'слишком много попыток, подождите ' + wait + ' с' });
+      if (wait) {
+        authLog('✗ пароль: ' + email + ' — слишком много попыток, блок ещё ' + wait + ' с · ' + clientIp(req), 'blk|' + key);
+        return reply(res, 429, { error: 'слишком много попыток, подождите ' + wait + ' с' });
+      }
     }
     try {
       const tokens = await gotrue.signInWithPassword(email, password);
       // счётчик адреса не сбрасываем: иначе вход в свой аккаунт между попытками
       // обнулял бы перебор чужих
       attempts.delete(mail);
-      return startSession(req, res, tokens);
+      return startSession(req, res, tokens, null, 'пароль');
     } catch (e) {
+      // Текст Supabase различает «неверный пароль» и «почта не подтверждена» —
+      // человеку оба показываем одинаково, а в журнале нужна разница
+      authLog('✗ пароль: ' + email + ' — ' + authWhy(e) + ' · ' + clientIp(req));
       if (e.transport) return reply(res, 503, { error: 'сервис входа недоступен, попробуйте позже' });
       loginFailed(ip); loginFailed(mail);
       return reply(res, 401, { error: 'неверная почта или пароль' });
@@ -513,15 +550,23 @@ async function handleSso(req, res, url, p) {
     const auth = String(req.headers.authorization || '');
     const given = auth.startsWith('Bearer ') ? auth.slice(7) : '';
     const a = Buffer.from(given), b = Buffer.from(SSO_SECRET);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b))
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      authLog('✗ sso-тикет: не тот ключ — DOSKA_SSO_SECRET в mcko-app и на доске разные? · ' + clientIp(req), 'sso-key');
       return reply(res, 401, { error: 'не тот ключ' });
+    }
 
     const body = await jsonBody(req);
     const hash = str(body.hashed_token, 512);
     if (!hash) return reply(res, 400, { error: 'нет hashed_token' });
-    if (tickets.size > 1000) return reply(res, 503, { error: 'слишком много запросов' });
+    if (tickets.size > 1000) {
+      authLog('✗ sso-тикет: очередь тикетов полна (' + tickets.size + ')', 'sso-full');
+      return reply(res, 503, { error: 'слишком много запросов' });
+    }
     const ticket = rnd(32);
-    tickets.set(ticket, { hash, until: Date.now() + 60 * 1000 });
+    tickets.set(ticket, { hash, at: Date.now(), until: Date.now() + 60 * 1000, used: 0 });
+    // Кому — здесь ещё неизвестно (это узнаётся только при проверке ссылки),
+    // но сама строка показывает, что mcko-app до доски достучалась
+    authLog('· sso: тикет ' + ticket.slice(0, 6) + ' выдан mcko-app');
     return reply(res, 200, { ticket, expires_in: 60 });
   }
 
@@ -530,16 +575,23 @@ async function handleSso(req, res, url, p) {
     const boardId = url.searchParams.get('b') || '';
     const dest = okId(boardId) ? '/board/' + boardId : '/';
     const rec = tickets.get(ticket);
-    tickets.delete(ticket);                              // строго один раз
-    if (!rec || rec.until < Date.now()) {
+    const now = Date.now();
+    const sec = ms => Math.round(ms / 1000);
+    const tag = 'sso: тикет ' + (ticket.slice(0, 6) || '—') + ' → ' + dest + ' · ' + clientIp(req);
+    if (!rec || rec.used || rec.until < now) {
+      authLog('✗ ' + tag + ' — ' + (
+        !rec ? 'не найден (не выдавался, старше 6 мин или сервер перезапускался)'
+        : rec.used ? 'уже использован ' + sec(now - rec.used) + ' с назад (ссылку открыли повторно)'
+        : 'просрочен: открыт через ' + sec(now - rec.at) + ' с после выдачи'));
       res.writeHead(302, { location: '/login?e=ticket' });
       return res.end();
     }
+    rec.used = now;                                      // строго один раз
     try {
       const tokens = await gotrue.verifyTokenHash(rec.hash);
-      return startSession(req, res, tokens, dest);
+      return await startSession(req, res, tokens, dest, tag);
     } catch (e) {
-      console.error('sso', e.message);
+      authLog('✗ ' + tag + ' — ' + (e.transport ? authWhy(e) : 'ссылка не принята: ' + e.message));
       res.writeHead(302, { location: '/login?e=' + (e.transport ? 'offline' : 'ticket') });
       return res.end();
     }
@@ -563,8 +615,15 @@ async function handleGuestEnter(req, res) {
   // доски, если владелец включил гостевой доступ.
   let row;
   try { row = token ? await db.guestOpen(boardId, token) : await db.guestOpenByLink(boardId); }
-  catch (e) { return reply(res, e.transport ? 503 : 400, { error: e.message }); }
-  if (!row) return reply(res, 403, { error: 'ссылка недействительна' });
+  catch (e) {
+    authLog('✗ гость ' + (name || '?') + ' → доска ' + boardId + ' — ' + e.message);
+    return reply(res, e.transport ? 503 : 400, { error: e.message });
+  }
+  if (!row) {
+    authLog('✗ гость ' + (name || '?') + ' → доска ' + boardId + ' — ' +
+            (token ? 'ссылка недействительна (отозвана или доска удалена)' : 'гостевой доступ к доске выключен'));
+    return reply(res, 403, { error: 'ссылка недействительна' });
+  }
 
   const guestId = 'g:' + (/^[A-Za-z0-9_-]{8,32}$/.test(str(b.guestId, 32)) ? str(b.guestId, 32) : rnd(16));
   const s = await session.createGuest({ boardId, level: row.access, guestId, name });
@@ -582,7 +641,10 @@ async function handleBoards(req, res, url, p) {
   const s = await session.fromRequest(req);
   if (!s || s.kind !== 'user') return reply(res, 401, { error: 'не авторизовано' });
   const token = await session.accessToken(s);
-  if (!token) return reply(res, 401, { error: 'сессия истекла' });
+  if (!token) {
+    authLog('✗ сессия истекла: ' + whoIs(s) + ' — Supabase не продлил вход, нужно войти заново', 'exp|' + s.uid);
+    return reply(res, 401, { error: 'сессия истекла' });
+  }
 
   const seg = p.split('/').filter(Boolean);      // api, boards, [id], [участок], [uid]
   const id = seg[2] || '';
@@ -1149,13 +1211,20 @@ server.on('upgrade', async (req, socket, head) => {
   socket.on('error', () => {});
   const host = req.headers.host, o = req.headers.origin;
   if (o && o !== 'http://' + host && o !== 'https://' + host) {
+    authLog('✗ сокет: чужой Origin ' + String(o).slice(0, 80) + ' · ' + clientIp(req), 'wso|' + o);
     socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return socket.destroy();
   }
   if (tooMany(req, 'ws', 240)) {
     socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n'); return socket.destroy();
   }
   const s = await session.fromRequest(req).catch(() => null);
-  if (!s) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); return socket.destroy(); }
+  if (!s) {
+    // Самая частая причина «доска не открывается» у ученика: кука не дошла
+    // (другой браузер, приватное окно, запрет сторонних кук) или сессия истекла
+    authLog('✗ сокет без сессии: кука не пришла или сессия истекла · ' + clientIp(req) +
+            ' · ' + String(req.headers['user-agent'] || '?').slice(0, 80), 'ws401|' + clientIp(req));
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); return socket.destroy();
+  }
   wss.handleUpgrade(req, socket, head, ws => {
     ws.session = s;
     wss.emit('connection', ws, req);
@@ -1761,13 +1830,19 @@ wss.on('connection', (ws, req) => {
       const id = String(m.room);
       const s = ws.session;
       const { cap, board } = await cap_.resolve(s, id);
-      if (cap === 'none') { send(ws, { t: 'denied' }); ws.close(4003, 'нет доступа'); return; }
+      if (cap === 'none') {
+        authLog('✗ доска ' + id + ': нет доступа — ' + whoIs(s), 'deny|' + id + '|' + (s.uid || s.guestId));
+        send(ws, { t: 'denied' }); ws.close(4003, 'нет доступа'); return;
+      }
 
       const room = await loadRoom(id);
       // Пока ждали базу и диск, человек мог уйти. Событие close уже отработало,
       // и добавленный сейчас сокет остался бы в комнате призраком навсегда.
       if (ws.readyState !== 1) return;
-      if (cap !== 'owner' && room.clients.size >= MAX_PEERS) { ws.close(4008, 'доска заполнена'); return; }
+      if (cap !== 'owner' && room.clients.size >= MAX_PEERS) {
+        authLog('✗ доска ' + id + ': заполнена (' + room.clients.size + ' из ' + MAX_PEERS + ') — ' + whoIs(s), 'full|' + id);
+        ws.close(4008, 'доска заполнена'); return;
+      }
       clearTimeout(ws.joinTimer);
       if (board) applyMeta(room, board);
       ws.room = room;
@@ -2098,7 +2173,10 @@ async function recheckCap(ws) {
   catch { return; }                           // сбой связи прав не отнимает
   if (cap === ws.me.cap) return;
   ws.me.cap = cap;
-  if (cap === 'none') { send(ws, { t: 'denied' }); ws.close(4003, 'доступ отозван'); return; }
+  if (cap === 'none') {
+    authLog('✗ доска ' + ws.room.id + ': доступ отозван во время урока — ' + whoIs(ws.session));
+    send(ws, { t: 'denied' }); ws.close(4003, 'доступ отозван'); return;
+  }
   send(ws, { t: 'cap', cap });
   broadcast(ws.room, { t: 'peer', peer: peerInfo(ws) }, ws);
 }
